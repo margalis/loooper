@@ -3,12 +3,15 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Gesture Looper - Phase 3: Audio Core and Layers</title>
+    <title>Gesture Looper - Phase 5: Synth</title>
+    <meta name="theme-color" content="#14121c" />
+    <link rel="manifest" href="%BASE_URL%manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="%BASE_URL%icons/apple-touch-icon.png" />
     <link rel="stylesheet" href="/src/style.css" />
   </head>
   <body>
     <main>
-      <h1>Gesture Looper <span class="tag">phase 3: audio core + layers</span></h1>
+      <h1>Gesture Looper <span class="tag">phase 5: synth</span></h1>
 
       <div class="stage">
         <!-- The video and the canvas are stacked on top of each other.
@@ -53,6 +56,35 @@
             </select>
           </div>
           <div class="row">
+            <label for="instrument">Right hand plays</label>
+            <select id="instrument">
+              <option value="synth" selected>Synth chords</option>
+              <option value="off">Nothing</option>
+            </select>
+            <span class="unit">(key I)</span>
+          </div>
+          <div class="row synth-only" hidden>
+            <label for="synth-key">Key</label>
+            <select id="synth-key"></select>
+            <select id="synth-scale"></select>
+          </div>
+          <div class="row synth-only" hidden>
+            <label for="synth-chords">Chords</label>
+            <select id="synth-chords">
+              <option value="triads" selected>Triads</option>
+              <option value="sevenths">With 7ths</option>
+            </select>
+          </div>
+          <div class="row">
+            <label for="drum-snap">Recording snap</label>
+            <select id="drum-snap">
+              <option value="0">Off (as played)</option>
+              <option value="1">Quarter notes</option>
+              <option value="2" selected>Eighth notes</option>
+              <option value="4">Sixteenth notes</option>
+            </select>
+          </div>
+          <div class="row">
             <label for="metronome">Metronome</label>
             <input id="metronome" type="checkbox" checked />
             <span class="unit">on / off (key M)</span>
@@ -89,6 +121,15 @@
         <div class="conf" id="autosave-info">Autosave: starting up...</div>
       </section>
 
+      <section class="hand synth-panel" id="synth-panel" hidden>
+        <h2>Synth chords <span class="role">right hand, or hold a chord with the mouse</span></h2>
+        <div class="chords" id="chords"></div>
+        <div class="conf">
+          Pinch thumb and index finger = sound on, let go (or make a fist) = off. Move your hand <strong>up and down</strong> to change chord (highest hand = highest chord).
+          Record a take with <strong>left thumbs up</strong> or key <kbd>D</kbd>: chords are snapped to the beat.
+        </div>
+      </section>
+
       <section class="hud">
         <div class="hand" id="hand-left">
           <h2>Left hand <span class="role">loop control</span></h2>
@@ -98,7 +139,7 @@
           <div class="action" id="left-action"></div>
         </div>
         <div class="hand" id="hand-right">
-          <h2>Right hand <span class="role">instruments, later</span></h2>
+          <h2>Right hand <span class="role" id="right-role">synth chords</span></h2>
           <div class="ring" id="right-ring"></div>
           <div class="gesture" id="right-gesture">-</div>
           <div class="conf" id="right-conf"></div>
@@ -116,7 +157,7 @@
           <h2>Gesture map</h2>
           <ul id="bindings" class="list"></ul>
           <div class="conf">
-            Keyboard backup: <kbd>R</kbd> record, <kbd>S</kbd> stop/resume, <kbd>U</kbd> undo, <kbd>C</kbd> clear, <kbd>M</kbd> metronome, <kbd>1</kbd>-<kbd>9</kbd> mute layers.
+            Keyboard backup: <kbd>R</kbd> record, <kbd>S</kbd> stop/resume, <kbd>U</kbd> undo, <kbd>C</kbd> clear, <kbd>D</kbd> instrument take, <kbd>I</kbd> switch instrument, <kbd>M</kbd> metronome, <kbd>1</kbd>-<kbd>9</kbd> mute layers.
           </div>
         </div>
         <div class="hand">

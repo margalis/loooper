@@ -13,10 +13,13 @@ import type { Intent } from "../config";
 import type { AudioEngine } from "./audioEngine";
 import { BEATS_PER_BAR, effectiveBpm, makeGrid, mod, nextBoundary, type TempoGrid } from "./grid";
 import { MAX_VOLUME, computePeaks, effectiveGain } from "./mix";
+import { LiveSynth, chordFreqs, renderSynth, type ChordSettings, type SynthNote } from "./synth";
 import type { SessionData } from "../session/session";
 
 export type LooperState = "idle" | "countIn" | "recording" | "playing" | "stopped";
 export type BarsSetting = number | "auto";
+export type LayerKind = "voice" | "synth";
+export type Instrument = "synth" | "off";
 
 /** In "auto" mode a recording stops by itself after this many bars. */
 export const MAX_AUTO_BARS = 16;
@@ -28,9 +31,13 @@ const START_MARGIN_SEC = 0.03; // safety gap when starting a loop player
 const TRIM_MARGIN_SEC = 0.05; // safety gap when closing a recording early
 const PEEK_LEAD_SEC = 0.3; // how long before a take ends we grab a preview of it (see onPeek)
 const MIN_EARLY_LOOP_SEC = 1; // shorter loops skip the preview trick
+const DRUM_LAYER_LEAD_SEC = 0.1; // a finished synth take starts its layer this long before the take ends
+const DRUM_LATE_HITS_SEC = 0.25; // notes detected this long after the end still count (camera delay)
+const SYNTH_BUS_GAIN = 0.9; // live synth volume
 
 interface Layer {
   id: number;
+  kind: LayerKind;
   name: string;
   buffer: AudioBuffer;
   gain: GainNode;
@@ -46,6 +53,7 @@ interface Layer {
 /** What the screen needs to know about one layer. */
 export interface LayerInfo {
   id: number;
+  kind: LayerKind;
   name: string;
   volume: number;
   muted: boolean;
@@ -57,6 +65,13 @@ const GAIN_SMOOTHING_SEC = 0.015; // volume/mute changes glide, so they never cl
 
 interface Take {
   id: number;
+  kind: LayerKind;
+  /** Finished chord notes played during a synth take. */
+  notes: SynthNote[];
+  /** The chord that is sounding right now during a synth take (its end is not known yet). */
+  open: SynthNote | null;
+  /** Synth takes: true once the recording window has started. */
+  begun: boolean;
   isFirst: boolean;
   /** First count-in click. */
   countInStart: number;
@@ -94,6 +109,10 @@ export interface LooperSnapshot {
   micLevel: number;
   /** Goes up whenever a layer is added, removed, muted, soloed or its volume changes. */
   layersVersion: number;
+  /** What kind of take is open right now, or null. */
+  takeKind: LayerKind | null;
+  /** During a synth take: how many notes were recorded so far. */
+  takeEvents: number | null;
 }
 
 export class Looper {
@@ -102,6 +121,7 @@ export class Looper {
   private playing = false;
   private nextId = 1;
   private nameCounter = 1;
+  private kindCounters = { synth: 1 };
   private version = 0;
 
   /** Called whenever the layers (or their settings) change. Used for autosave. */
@@ -118,10 +138,25 @@ export class Looper {
   private metronomeOn = true;
   private metronomeAlways = false;
   private trimMs = 0;
+  /** Notes per beat when recording: 0 = off, 1 = quarter notes, 2 = eighths, 4 = sixteenths. */
+  private drumSnap = 2;
+  private drumLatencyMs = 0;
+  private instrument: Instrument = "synth";
+  private synthSettings: ChordSettings = { key: 0, scale: "minor", sevenths: false };
+  private liveSynth: LiveSynth;
+  private liveFreqs: number[] | null = null;
+  /** A finished synth take that is still waiting for late notes (see tick). */
+  private drumTail: { take: Take; layer: Layer; finalAt: number; hitCount: number } | null = null;
   private timer: number | undefined;
 
   constructor(private audio: AudioEngine) {
     this.tempo = makeGrid(this.bpm, audio.sampleRate);
+
+    const synthBus = audio.ctx.createGain();
+    synthBus.gain.value = SYNTH_BUS_GAIN;
+    synthBus.connect(audio.master);
+    this.liveSynth = new LiveSynth(audio.ctx, synthBus);
+
     audio.onRecorded = (id, data) => this.onRecorded(id, data);
     audio.onPeek = (id, data) => this.onPeek(id, data);
     this.timer = window.setInterval(() => this.tick(), TICK_MS);
@@ -165,6 +200,26 @@ export class Looper {
     this.metronomeAlways = on;
   }
 
+  /** How tightly recorded notes snap to the beat: notes per beat (0 = no snapping). */
+  setDrumSnap(perBeat: number): void {
+    this.drumSnap = perBeat;
+  }
+
+  /** What the right hand plays. Switching away from the synth silences it. */
+  setInstrument(instrument: Instrument): void {
+    this.instrument = instrument;
+    if (instrument !== "synth") this.synthStop(false);
+  }
+
+  setSynth(settings: ChordSettings): void {
+    this.synthSettings = settings;
+  }
+
+  /** How much earlier than detected a note is placed when recorded (camera delay). */
+  setDrumLatencyMs(ms: number): void {
+    this.drumLatencyMs = ms;
+  }
+
   /** Extra manual correction for latency, in milliseconds (positive = sound arrives later). */
   setTrimMs(ms: number): void {
     this.trimMs = ms;
@@ -179,6 +234,8 @@ export class Looper {
     switch (intent) {
       case "RECORD_TOGGLE":
         return this.recordToggle();
+      case "INSTRUMENT_TOGGLE":
+        return this.instrumentToggle();
       case "STOP":
         return this.stopToggle();
       case "UNDO":
@@ -189,6 +246,7 @@ export class Looper {
   }
 
   recordToggle(): string {
+    if (this.take && this.take.kind !== "voice") return "Finish the synth take first";
     if (this.take) {
       const phase = this.audio.nowFrame() < this.take.startFrame ? "countIn" : "recording";
       if (phase === "countIn") {
@@ -198,6 +256,90 @@ export class Looper {
       return this.closeTake();
     }
     return this.armTake();
+  }
+
+  /** Same idea as recordToggle, but the take captures what the right hand plays (synth). */
+  instrumentToggle(): string {
+    const take = this.take;
+    if (take) {
+      if (take.kind === "voice") return "Finish the voice take first";
+      if (this.audio.nowFrame() < take.startFrame) {
+        this.cancelTake();
+        return "Cancelled";
+      }
+      return this.closeTake();
+    }
+    if (this.instrument === "off") return "Choose Synth for the right hand first";
+    return this.armTake(this.instrument);
+  }
+
+  /** The take (or just-finished take) that currently collects notes of this kind, if any. */
+  private eventTake(kind: LayerKind): Take | null {
+    if (this.take?.kind === kind) return this.take;
+    const tail = this.drumTail;
+    if (tail && tail.take.kind === kind && this.audio.nowFrame() < tail.finalAt) return tail.take;
+    return null;
+  }
+
+  /** Snaps a frame (relative to the loop start) to the beat grid, if snapping is on. */
+  private snapRel(rel: number, step: number): number {
+    return step > 0 ? Math.round(Math.round(rel / step) * step) : Math.round(rel);
+  }
+
+  /** Starts sounding the chord on this scale degree (0..6). Recorded when a synth take is open. */
+  synthPlay(degree: number, fromCamera = false): void {
+    const freqs = chordFreqs(this.synthSettings, degree);
+    this.liveSynth.play(freqs);
+    this.liveFreqs = freqs;
+
+    const take = this.eventTake("synth");
+    if (!take || this.originFrame === null) return;
+    const a = this.audio;
+    const step = this.drumSnap > 0 ? this.tempo.beatFrames / this.drumSnap : 0;
+    const raw = a.nowFrame() - Math.round(((fromCamera ? this.drumLatencyMs : 0) / 1000) * a.sampleRate);
+    if (raw >= take.endFrame + step / 2) return;
+    if (take.open) this.closeNote(take, raw, step);
+    if (raw < take.startFrame - step / 2) return; // during the count-in: if still held at the start, tick() opens it
+    take.open = { freqs, startRel: this.snapRel(raw - this.originFrame, step), endRel: 0 };
+  }
+
+  /** Stops the chord. */
+  synthStop(fromCamera = false): void {
+    this.liveSynth.stop();
+    this.liveFreqs = null;
+
+    const take = this.eventTake("synth");
+    if (!take || !take.open || this.originFrame === null) return;
+    const a = this.audio;
+    const step = this.drumSnap > 0 ? this.tempo.beatFrames / this.drumSnap : 0;
+    const raw = a.nowFrame() - Math.round(((fromCamera ? this.drumLatencyMs : 0) / 1000) * a.sampleRate);
+    this.closeNote(take, raw, step);
+  }
+
+  private closeNote(take: Take, raw: number, step: number): void {
+    const open = take.open;
+    if (!open) return;
+    const minLen = step > 0 ? step : this.frames(0.06);
+    const endRel = Math.max(open.startRel + minLen, this.snapRel(raw - this.originFrame!, step));
+    take.notes.push({ ...open, endRel });
+    take.open = null;
+  }
+
+  /** All notes of a synth take, with a chord that is still sounding closed at the take's end. */
+  private closeOpenAtEnd(take: Take): void {
+    if (take.open) {
+      const endRel = Math.max(take.open.startRel + 1, take.endFrame - this.originFrame!);
+      take.notes.push({ ...take.open, endRel });
+      take.open = null;
+    }
+  }
+
+  private eventCount(take: Take): number {
+    return take.notes.length + (take.open ? 1 : 0);
+  }
+
+  private renderTake(take: Take, length: number) {
+    return renderSynth(take.notes, length, this.audio.sampleRate);
   }
 
   stopToggle(): string {
@@ -245,7 +387,7 @@ export class Looper {
   // ---------------------------------------------------------------------------
 
   getLayerInfos(): LayerInfo[] {
-    return this.layers.map((l) => ({ id: l.id, name: l.name, volume: l.volume, muted: l.muted, solo: l.solo, peaks: l.peaks }));
+    return this.layers.map((l) => ({ id: l.id, kind: l.kind, name: l.name, volume: l.volume, muted: l.muted, solo: l.solo, peaks: l.peaks }));
   }
 
   private find(id: number): Layer | undefined {
@@ -330,6 +472,7 @@ export class Looper {
       bpm: this.bpm,
       bars: this.loopFrames / this.tempo.barFrames,
       layers: this.layers.map((l) => ({
+        kind: l.kind,
         name: l.name,
         volume: l.volume,
         muted: l.muted,
@@ -379,6 +522,7 @@ export class Looper {
       gain.connect(this.audio.master);
       this.layers.push({
         id: this.nextId++,
+        kind: src.kind === "synth" ? "synth" : "voice",
         name: src.name,
         buffer,
         gain,
@@ -390,6 +534,7 @@ export class Looper {
       });
     }
     this.nameCounter = Math.max(this.nameCounter, this.layers.length + 1);
+    this.kindCounters.synth = Math.max(this.kindCounters.synth, this.layers.length + 1);
     this.applyGainsNow();
     this.playing = true;
     for (const layer of this.layers) this.startLayer(layer, this.originFrame);
@@ -425,12 +570,13 @@ export class Looper {
   // Recording
   // ---------------------------------------------------------------------------
 
-  private armTake(): string {
+  private armTake(kind: LayerKind = "voice"): string {
     const a = this.audio;
     const now = a.nowFrame();
     const lead = this.frames(START_LEAD_SEC);
     const id = this.nextId++;
-    const comp = Math.round((a.latencySec() + this.trimMs / 1000) * a.sampleRate);
+    // Chords come from the camera, not the microphone: their delay is handled when they are played.
+    const comp = kind !== "voice" ? 0 : Math.round((a.latencySec() + this.trimMs / 1000) * a.sampleRate);
     let take: Take;
 
     if (this.layers.length === 0) {
@@ -443,6 +589,10 @@ export class Looper {
       this.nextBeatIndex = Math.ceil((now - this.originFrame) / this.tempo.beatFrames);
       take = {
         id,
+        kind,
+        notes: [],
+        open: null,
+        begun: false,
         isFirst: true,
         countInStart: this.originFrame - barF,
         startFrame: this.originFrame,
@@ -458,6 +608,10 @@ export class Looper {
       const startFrame = nextBoundary(now + lead, this.originFrame!, this.loopFrames!);
       take = {
         id,
+        kind,
+        notes: [],
+        open: null,
+        begun: false,
         isFirst: false,
         countInStart: Math.max(now, startFrame - this.tempo.barFrames),
         startFrame,
@@ -471,7 +625,7 @@ export class Looper {
     }
 
     this.take = take;
-    a.startRecording(take.id, take.startFrame + comp, take.maxEndFrame + comp);
+    if (kind === "voice") a.startRecording(take.id, take.startFrame + comp, take.maxEndFrame + comp);
     return take.isFirst ? "Count-in..." : "Recording starts at the loop start";
   }
 
@@ -488,18 +642,52 @@ export class Looper {
     }
     take.endFrame = end;
     if (take.isFirst && this.loopFrames === null) this.loopFrames = bars * barF;
-    this.audio.trimRecording(take.id, end + take.comp);
+    if (take.kind === "voice") this.audio.trimRecording(take.id, end + take.comp);
     return `Closing at the end of bar ${bars}`;
   }
 
   private cancelTake(): void {
     const take = this.take;
     if (!take) return;
-    this.audio.cancelRecording(take.id);
+    if (take.kind === "voice") this.audio.cancelRecording(take.id);
     this.dropEarly(take);
     this.take = null;
     this.pendingResumeFrame = null;
     if (take.isFirst && this.layers.length === 0) this.resetGrid();
+  }
+
+  /** Turns a synth take into a layer and starts it on the loop boundary. */
+  private finishEventTake(take: Take): void {
+    const length = this.loopFrames!;
+    if (take.kind === "synth") this.closeOpenAtEnd(take);
+    const samples = this.renderTake(take, length);
+    const buffer = this.audio.ctx.createBuffer(1, length, this.audio.sampleRate);
+    buffer.copyToChannel(samples, 0);
+    const gain = this.audio.ctx.createGain();
+    gain.connect(this.audio.master);
+    const kind = take.kind;
+    const counter = this.kindCounters.synth++;
+    const layer: Layer = {
+      id: take.id,
+      kind,
+      name: `Synth ${counter}`,
+      buffer,
+      gain,
+      source: null,
+      volume: 1,
+      muted: false,
+      solo: false,
+      peaks: computePeaks(samples),
+    };
+    for (const l of this.layers) l.solo = false;
+    this.layers.push(layer);
+    this.applyGains();
+    this.applyGainsNow();
+    this.take = null;
+    this.playing = true;
+    this.startLayer(layer, take.endFrame);
+    this.drumTail = { take, layer, finalAt: take.endFrame + this.frames(DRUM_LATE_HITS_SEC), hitCount: this.eventCount(take) };
+    this.changed();
   }
 
   /**
@@ -564,6 +752,7 @@ export class Looper {
     if (!early) gain.connect(this.audio.master);
     const layer: Layer = {
       id,
+      kind: "voice",
       name: `Layer ${this.nameCounter++}`,
       buffer,
       gain,
@@ -603,8 +792,11 @@ export class Looper {
    * Starts a layer so that it is in step with the loop, wherever in the cycle we are.
    * `notBefore` lets a caller ask for a later start (e.g. the next loop boundary).
    */
-  private startLayer(layer: Layer, notBefore = 0): number {
-    this.stopLayerSource(layer);
+  private startLayer(layer: Layer, notBefore = 0, seamless = false): number {
+    // "seamless": keep the old player running until the exact frame the new one begins.
+    const old = seamless ? layer.source : null;
+    if (seamless) layer.source = null;
+    else this.stopLayerSource(layer);
     const sr = this.audio.sampleRate;
     const when = Math.max(notBefore, this.audio.nowFrame() + this.frames(START_MARGIN_SEC));
     const offset = mod(when - this.originFrame!, this.loopFrames!);
@@ -615,6 +807,14 @@ export class Looper {
     source.connect(layer.gain);
     source.start(when / sr, offset / sr);
     layer.source = source;
+    if (old) {
+      try {
+        old.stop(when / sr);
+      } catch {
+        // already stopped
+      }
+      old.onended = () => old.disconnect();
+    }
     return when;
   }
 
@@ -645,6 +845,7 @@ export class Looper {
     this.loopFrames = null;
     this.playing = false;
     this.pendingResumeFrame = null;
+    this.drumTail = null;
   }
 
   // ---------------------------------------------------------------------------
@@ -672,6 +873,7 @@ export class Looper {
     const take = this.take;
     if (
       take &&
+      take.kind === "voice" &&
       !take.peeked &&
       this.loopFrames !== null &&
       this.loopFrames > this.frames(MIN_EARLY_LOOP_SEC) &&
@@ -681,6 +883,43 @@ export class Looper {
     ) {
       take.peeked = true;
       this.audio.peekRecording(take.id);
+    }
+
+    // Synth takes: a chord that is already sounding when the recording window opens starts right there.
+    const synthTake = this.take;
+    if (synthTake && synthTake.kind === "synth" && !synthTake.begun && now >= synthTake.startFrame) {
+      synthTake.begun = true;
+      if (this.liveFreqs && !synthTake.open && this.originFrame !== null) {
+        synthTake.open = { freqs: this.liveFreqs, startRel: synthTake.startFrame - this.originFrame, endRel: 0 };
+      }
+    }
+
+    // Synth takes: the layer is built just before the take ends, so it starts exactly on the
+    // loop boundary. Notes detected a moment later (camera delay) are added shortly after.
+    const eventTake = this.take;
+    if (
+      eventTake &&
+      eventTake.kind !== "voice" &&
+      !eventTake.peeked &&
+      this.loopFrames !== null &&
+      eventTake.endFrame - now <= this.frames(DRUM_LAYER_LEAD_SEC)
+    ) {
+      eventTake.peeked = true;
+      this.finishEventTake(eventTake);
+    }
+    const tail = this.drumTail;
+    if (tail && now >= tail.finalAt) {
+      this.drumTail = null;
+      if (tail.take.kind === "synth") this.closeOpenAtEnd(tail.take);
+      if (this.layers.includes(tail.layer) && this.eventCount(tail.take) !== tail.hitCount) {
+        const samples = this.renderTake(tail.take, this.loopFrames!);
+        const buffer = this.audio.ctx.createBuffer(1, samples.length, this.audio.sampleRate);
+        buffer.copyToChannel(samples, 0);
+        tail.layer.buffer = buffer;
+        tail.layer.peaks = computePeaks(samples);
+        if (this.playing) this.startLayer(tail.layer, 0, true);
+        this.changed();
+      }
     }
 
     // Restart stopped layers together at a loop boundary.
@@ -737,6 +976,8 @@ export class Looper {
       latencyMs: (a.latencySec() + this.trimMs / 1000) * 1000,
       micLevel: a.micPeak,
       layersVersion: this.version,
+      takeKind: take ? take.kind : null,
+      takeEvents: take && take.kind !== "voice" ? this.eventCount(take) : null,
     };
   }
 

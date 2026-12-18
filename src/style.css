@@ -456,3 +456,62 @@ kbd {
     grid-column: 1 / -1;
   }
 }
+
+/* ---- Synth chords ---- */
+.synth-panel {
+  margin-bottom: 16px;
+}
+
+.chords {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 360px;
+  margin-bottom: 10px;
+}
+
+.chord {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  padding: 8px 14px;
+  background: #2a2540;
+  color: var(--text);
+  border: 1px solid #3a3452;
+  border-radius: 10px;
+  font: inherit;
+  cursor: pointer;
+  user-select: none;
+  transition: background 0.1s, border-color 0.1s;
+}
+
+.chord .chord-roman {
+  color: var(--muted);
+  font-size: 0.85rem;
+  min-width: 3em;
+  text-align: left;
+}
+
+.chord .chord-name {
+  font-weight: 600;
+  font-size: 1.05rem;
+}
+
+.chord.active {
+  background: #7fd6ff;
+  color: #10202a;
+  border-color: #bfeaff;
+}
+
+.chord.active .chord-roman {
+  color: #2a4656;
+}
+
+.layer.synth .lname {
+  color: #7fd6ff;
+}
+
+/* The "hidden" attribute must win over any display rule (rows that appear only for some instruments). */
+[hidden] {
+  display: none !important;
+}

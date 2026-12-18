@@ -1,0 +1,61 @@
+# Publishes the app to GitHub Pages every time you push to main.
+# Pages serves over HTTPS, which the camera and service workers both require
+# (outside localhost, browsers refuse them on plain http).
+name: Deploy to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: # also lets you run it by hand from the Actions tab
+
+# The minimum permissions Pages deployment needs.
+permissions:
+  contents: read    # read the code
+  pages: write      # upload to Pages
+  id-token: write   # lets deploy-pages prove who it is
+
+# If two deploys start close together, finish the running one and keep only the
+# newest waiting one. We don't cancel a running deploy, to avoid half-published sites.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      # npm ci installs exactly what package-lock.json says (reproducible).
+      - run: npm ci
+
+      # Copies the MediaPipe WASM files and downloads the hand model. The model
+      # is not stored in git, so the build must fetch it, otherwise the deployed
+      # app would have no model to cache for offline use.
+      - run: npm run setup:offline
+
+      # A project site lives at https://<user>.github.io/<repo-name>/, not at the
+      # root, so every asset path must start with /<repo-name>/. BASE_PATH tells
+      # Vite that (see vite.config.ts).
+      - run: npm run build
+        env:
+          BASE_PATH: /${{ github.event.repository.name }}/
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

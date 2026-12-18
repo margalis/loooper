@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 // handTracker.ts
 // Wraps MediaPipe's GestureRecognizer so the rest of the app never has to
 // know about MediaPipe. This is the "recognition" layer from our plan: it only
@@ -10,13 +11,14 @@ import {
   type NormalizedLandmark,
 } from "@mediapipe/tasks-vision";
 
-// The WASM files MediaPipe needs. Version must match package.json.
-const WASM_URL =
-  "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.21/wasm";
+// The WASM files MediaPipe needs. They are copied from node_modules into
+// public/mediapipe/wasm by scripts/copy-mediapipe.mjs, so they come from our
+// own site and work offline. BASE_URL keeps this right if the app is hosted in a sub-folder.
+const WASM_URL = `${import.meta.env.BASE_URL}mediapipe/wasm`;
 
-// Google's pre-trained gesture model (about 8 MB, downloaded once by the browser).
-const MODEL_URL =
-  "https://storage.googleapis.com/mediapipe-models/gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task";
+// Google's pre-trained gesture model (about 8 MB). It is downloaded once by
+// scripts/fetch-model.mjs into public/models, and then served from our own site.
+const MODEL_URL = `${import.meta.env.BASE_URL}models/gesture_recognizer.task`;
 
 export type HandSide = "Left" | "Right";
 

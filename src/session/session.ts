@@ -14,6 +14,8 @@ import { decodeWav, encodeWav16, encodeWavFloat32 } from "./wav";
 import { buildZip, readZip } from "./zip";
 
 export interface SessionLayer {
+  /** "voice" (default) or "synth". Only used for labelling; old "drums" layers load as voice. */
+  kind?: "voice" | "drums" | "synth";
   name: string;
   volume: number;
   muted: boolean;
@@ -36,7 +38,7 @@ interface SessionJson {
   sampleRate: number;
   bpm: number;
   bars: number;
-  layers: { name: string; volume: number; muted: boolean; file: string }[];
+  layers: { name: string; kind?: string; volume: number; muted: boolean; file: string }[];
 }
 
 /** All unmuted layers added together at their volumes, scaled down only if it would clip. */
@@ -68,7 +70,7 @@ export function buildSessionZip(data: SessionData, when: Date = new Date()): Uin
     sampleRate: data.sampleRate,
     bpm: data.bpm,
     bars: data.bars,
-    layers: data.layers.map((l, i) => ({ name: l.name, volume: l.volume, muted: l.muted, file: `layer-${i + 1}.wav` })),
+    layers: data.layers.map((l, i) => ({ name: l.name, kind: l.kind ?? "voice", volume: l.volume, muted: l.muted, file: `layer-${i + 1}.wav` })),
   };
   files.push({ name: "session.json", data: encoder.encode(JSON.stringify(meta, null, 2)) });
   data.layers.forEach((l, i) => files.push({ name: `layer-${i + 1}.wav`, data: encodeWavFloat32(l.samples, data.sampleRate) }));
@@ -117,6 +119,7 @@ export async function parseSessionZip(bytes: Uint8Array): Promise<SessionData> {
     sampleRate = decoded.sampleRate; // trust the audio file over the json
     layers.push({
       name: String(entry.name ?? entry.file),
+      kind: entry.kind === "synth" ? "synth" : "voice",
       volume: Math.min(MAX_VOLUME, Math.max(0, Number(entry.volume ?? 1))),
       muted: Boolean(entry.muted),
       samples: decoded.samples,
