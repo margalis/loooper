@@ -6,12 +6,16 @@
 import { DrawingUtils } from "@mediapipe/tasks-vision";
 import { HandTracker, type HandReading, type HandSide } from "./handTracker";
 import { GestureEngine, type HandStatus, type IntentEvent } from "./gestureEngine";
-import { BINDINGS, type Intent } from "./config";
+import { BINDINGS, DRUM_LATENCY_MS, type Intent } from "./config";
+import { SynthEngine, pinchRatio } from "./synthEngine";
+import { KEY_NAMES, SCALES, SCALE_LABELS, chordLabel, type ChordSettings, type ScaleName } from "./audio/synth";
 import { AudioEngine } from "./audio/audioEngine";
-import { Looper, type BarsSetting, type LayerInfo, type LooperSnapshot, type LooperState } from "./audio/looper";
+import { Looper, type BarsSetting, type Instrument, type LayerInfo, type LooperSnapshot, type LooperState } from "./audio/looper";
 import { MAX_VOLUME } from "./audio/mix";
 import { buildSessionZip, parseSessionZip } from "./session/session";
 import { clearAutosave, loadAutosave, saveAutosave, type AutosaveRecord } from "./session/autosave";
+import { registerServiceWorker } from "./registerSw";
+void registerServiceWorker();
 
 // MediaPipe's left/right labels depend on mirroring. For your setup, false is correct.
 // true = swap the labels, false = trust them. Flip it if left and right look reversed.
@@ -65,6 +69,14 @@ const micName = el<HTMLDivElement>("mic-name");
 
 // Settings panel
 const bpmInput = el<HTMLInputElement>("bpm");
+const drumSnapSelect = el<HTMLSelectElement>("drum-snap");
+const instrumentSelect = el<HTMLSelectElement>("instrument");
+const synthKeySelect = el<HTMLSelectElement>("synth-key");
+const synthScaleSelect = el<HTMLSelectElement>("synth-scale");
+const synthChordsSelect = el<HTMLSelectElement>("synth-chords");
+const synthPanel = el<HTMLElement>("synth-panel");
+const chordsBox = el<HTMLDivElement>("chords");
+const rightRole = el<HTMLElement>("right-role");
 const tapButton = el<HTMLButtonElement>("tap");
 const barsSelect = el<HTMLSelectElement>("bars");
 const metronomeBox = el<HTMLInputElement>("metronome");
@@ -110,9 +122,14 @@ interface Settings {
   metronome: boolean; // master switch: off = no click at all
   clickAlways: boolean;
   trimMs: number;
+  drumSnap: number; // recorded hits/notes per beat: 0 = off, 1, 2 or 4
+  instrument: Instrument; // what the right hand plays
+  synthKey: number; // 0 = C ... 11 = B
+  synthScale: ScaleName;
+  synthSevenths: boolean;
 }
 
-const settings: Settings = { bpm: 100, bars: "2", metronome: true, clickAlways: false, trimMs: 0 };
+const settings: Settings = { bpm: 100, bars: "2", metronome: true, clickAlways: false, trimMs: 0, drumSnap: 2, instrument: "synth", synthKey: 0, synthScale: "minor", synthSevenths: false };
 
 function loadSettings(): void {
   try {
@@ -122,6 +139,11 @@ function loadSettings(): void {
     if (typeof saved.metronome === "boolean") settings.metronome = saved.metronome;
     if (typeof saved.clickAlways === "boolean") settings.clickAlways = saved.clickAlways;
     if (typeof saved.trimMs === "number") settings.trimMs = saved.trimMs;
+    if (typeof saved.drumSnap === "number" && [0, 1, 2, 4].includes(saved.drumSnap)) settings.drumSnap = saved.drumSnap;
+    if (saved.instrument === "synth" || saved.instrument === "off") settings.instrument = saved.instrument;
+    if (typeof saved.synthKey === "number" && saved.synthKey >= 0 && saved.synthKey < 12) settings.synthKey = Math.floor(saved.synthKey);
+    if (typeof saved.synthScale === "string" && saved.synthScale in SCALES) settings.synthScale = saved.synthScale as ScaleName;
+    if (typeof saved.synthSevenths === "boolean") settings.synthSevenths = saved.synthSevenths;
   } catch {
     // storage unavailable: just use the defaults
   }
@@ -148,7 +170,18 @@ function applySettings(): void {
   clickAlways.disabled = !settings.metronome; // "during playback" means nothing when the click is off
   trimInput.value = String(settings.trimMs);
   trimValue.textContent = `${settings.trimMs} ms`;
+  drumSnapSelect.value = String(settings.drumSnap);
+  instrumentSelect.value = settings.instrument;
+  synthKeySelect.value = String(settings.synthKey);
+  synthScaleSelect.value = settings.synthScale;
+  synthChordsSelect.value = settings.synthSevenths ? "sevenths" : "triads";
+  applyInstrumentUI();
+  renderChords();
   if (looper) {
+    looper.setInstrument(settings.instrument);
+    looper.setSynth(chordSettings());
+    looper.setDrumSnap(settings.drumSnap);
+    looper.setDrumLatencyMs(DRUM_LATENCY_MS);
     looper.setBpm(settings.bpm);
     looper.setBars(barsFromString(settings.bars));
     looper.setMetronome(settings.metronome);
@@ -214,6 +247,50 @@ clickAlways.addEventListener("change", () => {
   saveSettings();
 });
 
+function chordSettings(): ChordSettings {
+  return { key: settings.synthKey, scale: settings.synthScale, sevenths: settings.synthSevenths };
+}
+
+// Fill the key and scale menus.
+KEY_NAMES.forEach((name, i) => synthKeySelect.add(new Option(name, String(i))));
+(Object.keys(SCALES) as ScaleName[]).forEach((name) => synthScaleSelect.add(new Option(SCALE_LABELS[name], name)));
+
+function setInstrument(instrument: Instrument): void {
+  if (settings.instrument === "synth" && instrument !== "synth") synthEngine.reset();
+  settings.instrument = instrument;
+  instrumentSelect.value = instrument;
+  looper?.setInstrument(instrument);
+  applyInstrumentUI();
+  saveSettings();
+}
+
+instrumentSelect.addEventListener("change", () => {
+  setInstrument(instrumentSelect.value as Instrument);
+  instrumentSelect.blur();
+});
+
+function synthSettingsChanged(): void {
+  settings.synthKey = Number(synthKeySelect.value);
+  settings.synthScale = synthScaleSelect.value as ScaleName;
+  settings.synthSevenths = synthChordsSelect.value === "sevenths";
+  looper?.setSynth(chordSettings());
+  renderChords();
+  saveSettings();
+}
+for (const select of [synthKeySelect, synthScaleSelect, synthChordsSelect]) {
+  select.addEventListener("change", () => {
+    synthSettingsChanged();
+    select.blur();
+  });
+}
+
+drumSnapSelect.addEventListener("change", () => {
+  settings.drumSnap = Number(drumSnapSelect.value);
+  looper?.setDrumSnap(settings.drumSnap);
+  saveSettings();
+  drumSnapSelect.blur();
+});
+
 trimInput.addEventListener("input", () => {
   settings.trimMs = Number(trimInput.value);
   trimValue.textContent = `${settings.trimMs} ms`;
@@ -252,9 +329,73 @@ function runIntent(event: IntentEvent): void {
 
 const engine = new GestureEngine(runIntent);
 
+// ---------------------------------------------------------------------------
+// Synth chords
+// ---------------------------------------------------------------------------
+
+const chordTiles: HTMLButtonElement[] = [];
+let mouseChord = false;
+
+function showChord(degree: number | null): void {
+  chordTiles.forEach((tile, i) => tile.classList.toggle("active", i === degree));
+}
+
+/** Starts, changes or stops the sounding chord. `fromCamera` hits are shifted earlier when recorded. */
+function setChord(degree: number | null, fromCamera: boolean): void {
+  if (degree === null) looper?.synthStop(fromCamera);
+  else looper?.synthPlay(degree, fromCamera);
+  showChord(degree);
+}
+
+const synthEngine = new SynthEngine((degree) => setChord(degree, true));
+
+/** Rebuilds the seven chord buttons for the current key and scale. Highest chord on top, like hand height. */
+function renderChords(): void {
+  chordsBox.textContent = "";
+  chordTiles.length = 0;
+  for (let degree = 6; degree >= 0; degree--) {
+    const label = chordLabel(chordSettings(), degree);
+    const tile = document.createElement("button");
+    tile.type = "button";
+    tile.className = "chord";
+    const roman = document.createElement("span");
+    roman.className = "chord-roman";
+    roman.textContent = label.roman;
+    const name = document.createElement("span");
+    name.className = "chord-name";
+    name.textContent = label.name;
+    tile.append(roman, name);
+    tile.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      mouseChord = true;
+      setChord(degree, false);
+    });
+    chordTiles[degree] = tile;
+    chordsBox.appendChild(tile);
+  }
+}
+renderChords();
+
+window.addEventListener("pointerup", () => {
+  if (mouseChord) {
+    mouseChord = false;
+    setChord(null, false);
+  }
+});
+
+const ROLES: Record<Instrument, string> = { synth: "synth chords", off: "not used" };
+
+/** Shows the panel and settings that belong to the chosen right-hand instrument. */
+function applyInstrumentUI(): void {
+  synthPanel.hidden = settings.instrument !== "synth";
+  for (const row of document.querySelectorAll<HTMLElement>(".synth-only")) row.hidden = settings.instrument !== "synth";
+  rightRole.textContent = ROLES[settings.instrument];
+}
+
 // Keyboard backup, handy for testing the sound without the camera.
 const KEY_INTENTS: Record<string, { intent: Intent; label: string }> = {
   r: { intent: "RECORD_TOGGLE", label: "Key R" },
+  d: { intent: "INSTRUMENT_TOGGLE", label: "Key D" },
   s: { intent: "STOP", label: "Key S" },
   u: { intent: "UNDO", label: "Key U" },
   c: { intent: "CLEAR_ALL", label: "Key C" },
@@ -271,6 +412,13 @@ document.addEventListener("keydown", (e) => {
     if (!looper) return;
     const n = Number(digit[1]);
     showToast(e.shiftKey ? looper.toggleSoloAt(n) : looper.toggleMuteAt(n));
+    return;
+  }
+
+  if (e.key.toLowerCase() === "i") {
+    const order: Instrument[] = ["synth", "off"];
+    setInstrument(order[(order.indexOf(settings.instrument) + 1) % order.length]);
+    showToast(`Right hand: ${ROLES[settings.instrument]}`);
     return;
   }
 
@@ -312,13 +460,13 @@ interface LayerRow {
 const layerRows = new Map<number, LayerRow>();
 let shownVersion = -1;
 
-function drawPeaks(canvasEl: HTMLCanvasElement, peaks: Float32Array): void {
+function drawPeaks(canvasEl: HTMLCanvasElement, peaks: Float32Array, color: string): void {
   const w = (canvasEl.width = 480);
   const h = (canvasEl.height = 72);
   const c = canvasEl.getContext("2d");
   if (!c) return;
   c.clearRect(0, 0, w, h);
-  c.fillStyle = "#b69cff";
+  c.fillStyle = color;
   const barW = w / peaks.length;
   for (let i = 0; i < peaks.length; i++) {
     const barH = Math.max(2, Math.min(1, peaks[i] * 1.6) * h);
@@ -338,7 +486,8 @@ function makeLayerRow(info: LayerInfo): LayerRow {
   const wave = document.createElement("div");
   wave.className = "wave";
   const waveCanvas = document.createElement("canvas");
-  drawPeaks(waveCanvas, info.peaks);
+  drawPeaks(waveCanvas, info.peaks, info.kind === "synth" ? "#7fd6ff" : "#b69cff");
+  if (info.kind !== "voice") root.classList.add(info.kind);
   const head = document.createElement("div");
   head.className = "lhead";
   wave.append(waveCanvas, head);
@@ -614,6 +763,9 @@ function loop(): void {
     const now = performance.now();
     const hands = tracker.detect(video, now, SWAP_HANDEDNESS);
     const statuses = engine.update(hands, now);
+    if (settings.instrument === "synth") {
+      synthEngine.update(hands.map((h) => ({ side: h.side, gesture: h.gesture, confidence: h.confidence, y: h.landmarks[9]?.y ?? 0.5, pinch: pinchRatio(h.landmarks, video.videoWidth / (video.videoHeight || 1)) })));
+    }
     render(hands, statuses);
     countFrame();
   }
@@ -682,10 +834,17 @@ function plural(n: number, word: string): string {
 }
 
 function detailText(s: LooperSnapshot): string {
+  if (s.takeKind === "synth") {
+    if (s.state === "countIn") return `Synth take starts in ${plural(s.beatsToStart ?? 0, "beat")}. Get your right hand ready`;
+    const bar = s.recBar ?? 1;
+    const count = plural(s.takeEvents ?? 0, "chord");
+    if (s.loopBars === null) return `Bar ${bar}, ${count}: thumbs up again closes the loop at the end of the bar`;
+    return `Bar ${Math.min(bar, s.loopBars)} of ${s.loopBars}, ${count}: thumbs up again ends the take early`;
+  }
   switch (s.state) {
     case "idle": {
       const length = s.barsSetting === "auto" ? "free-length" : plural(s.barsSetting, "bar");
-      return `Hold Victory to record a ${length} loop at ${Math.round(s.bpm)} BPM`;
+      return `Hold Victory to record a ${length} loop at ${Math.round(s.bpm)} BPM, or left thumbs up for the right-hand instrument`;
     }
     case "countIn":
       return `Recording starts in ${plural(s.beatsToStart ?? 0, "beat")}`;
@@ -707,7 +866,13 @@ function updateLooperUI(): void {
   if (!looper) return;
   const s = looper.snapshot();
 
-  looperState.textContent = s.state === "countIn" && s.beatsToStart ? `Count-in: ${s.beatsToStart}` : STATE_TITLES[s.state];
+  const instrumentTake = s.takeKind === "synth" ? s.takeKind : null;
+  looperState.textContent =
+    s.state === "countIn" && s.beatsToStart
+      ? `Count-in${instrumentTake ? ` (${instrumentTake})` : ""}: ${s.beatsToStart}`
+      : instrumentTake && s.state === "recording"
+        ? `Recording ${instrumentTake}`
+        : STATE_TITLES[s.state];
   looperDetail.textContent = detailText(s);
 
   // Timeline: playhead position, bar lines, colour by state.
